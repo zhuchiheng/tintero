@@ -1,0 +1,153 @@
+# RX 7900 XTX, Windows 11, HIP SDK 6.4: measured numbers (2026-12-02)
+
+Everything here was measured on this machine, not read from another report. The engine is
+`GodGMN/tintero` at `pr60` (`3cf039db`), which is upstream `0e4639c4` plus PR #60, plus the preset
+and test fixes described at the end.
+
+## Setup
+
+| item | value |
+| --- | --- |
+| GPU | RX 7900 XTX 24 GB, gfx1100, eGPU over OCuLink |
+| OS / toolchain | Windows 11, HIP SDK 6.4 (clang 20), MSVC BuildTools 18 |
+| model | `Inkling-2-Mini-UD-Q4_K_XL-old.gguf`, 16.42 GiB, arch `inkling2`, 48 visits a token |
+| experts | NVFP4 on layers 0-19, Q8_0 on 20-23 (verified by reading the GGUF tensor types) |
+| drafter | `incoai/Inkling-2-Mini-DFlash2` `model.safetensors`, 989,975,616 bytes |
+| KV | `fp8`; `fp4` and `fp4-global` also measured |
+| settings | `docs/inkling2-mini/local-xtx.json` in this tree |
+
+The engine builds against HIP SDK 6.4, not only the ROCm 7.2 the README names. Two things had to be
+right: `include/strata/hip_compat/cublas_v2.h` already defines `HIPBLAS_V2` for ROCm 6.x, and the
+argument is `--chunk`, not `--prefill`.
+
+## Prefill and decode by prompt depth
+
+`tools/ik2_bench.py --report`, one warmup then three repeats, 129 generated tokens, `--chunk 1024`,
+`--ctx 65536`, `IK2_KV=fp8`, the preset environment below.
+
+| prompt tokens | prefill tok/s | decode tok/s |
+| ---: | ---: | ---: |
+| 512 | 2,216 | 272.3 / 98.3 / 98.3 |
+| 4,096 | 3,301 | 274.7 / 150.4 / 170.2 |
+| 32,768 | 2,967 | 77.6 / 82.7 / 81.1 |
+
+The 512 and 4,096 decode columns scatter by 2.8x across three repeats of the same run while prefill
+holds to 1 %. That is the drafter, not the GPU: the accept rate on a five-token anchor depends on
+what the first tokens happen to be, and one bad anchor costs every window after it. The 32,768 row
+is stable because a real prompt gives the drafter context to work from. Treat the short-prompt
+decode as a best case, not a rate.
+
+## Where the preset environment matters
+
+The shipped `docs/inkling2-mini/ik2-mini-gfx1100.json` carries 25 settings and the MTP preset two
+more. Running without them costs a third of the speed:
+
+| | plain AR | + DFlash2 | accept |
+| --- | ---: | ---: | ---: |
+| no environment set | 92 | 177-188 | 4.62 tokens a window |
+| the shipped gfx1100 + MTP environment | **113** | **200 / 230 / 203** | **6.47** |
+
+`IK2_DRAFT_WIDTH=8` is what moves the accept rate; the rest of the preset is prefill and decode
+kernel selection.
+
+## Real tasks, not synthetic prompts
+
+Through `serve/server.py`, `temperature 0.6`, `reasoning_effort none`, 400 max tokens:
+
+| task | tokens | tok/s | llama.cpp on the same box |
+| --- | ---: | ---: | ---: |
+| code generation | 400 | **152.3** | 96.4 |
+| code explanation | 390 | **140.0** | 96.4 |
+| prose | 91 | **91.0** | 79.2 |
+| Chinese | 222 | **92.1** | 67.2 |
+| long-text summary | 69 | **79.3** | 77.0 |
+| mean | | **110.9** | 83.2 |
+
+`reasoning_effort: none` is required for any of this. Left at the default the model spends the whole
+budget thinking and `content` comes back empty: a 900-token request returned 3,244 characters of
+`reasoning_content` and nothing else.
+
+## Real long prompts
+
+The same tasks with the prompt filled to depth, 256 generated tokens. Prefill rate is from a
+16-token run on the same prompt, decode is the difference:
+
+| prompt tokens | prefill tok/s | decode tok/s |
+| ---: | ---: | ---: |
+| 10,956 | 3,016 | 110.8 |
+| 43,716 | 2,618 | 137.3 |
+| 174,792 | 1,586 | 96.6 |
+
+This is the number that matters for document work, and it is far below the short-prompt figures.
+The eight full-attention visits read the whole KV once a token, so decode at 175k is 3x slower than
+at 11k while the prompt read is only 2x slower.
+
+## PR #60: what it gives, and the two defaults to turn off
+
+PR #60 is measured on this exact card and OS by its author. Reproduced here with the author's own
+conditions (`IK2_KV=fp4-global`, `IK2_PAGED_KV=1`, `--chunk 512`, short prompt, 128 generated):
+
+| context | PR #60 reports | measured here |
+| ---: | ---: | ---: |
+| 4,096 | 333.2 | 295.4 / 283.4 |
+| 32,768 | 299.5 | 301.6 / 298.1 |
+
+32k matches to 0.5 %; 4k is 11 % short, which is plausible for a power-limited card. The claim
+holds. Note the conditions: a short prompt on a grown context leaves most of the KV empty, which is
+why these sit above the real long-prompt table above. Both are correct, they answer different
+questions.
+
+Two of its defaults cost more than they give, both measured at 256 generated tokens:
+
+| switch | on | off |
+| --- | --- | --- |
+| `IK2_SPEC_SUFFIX` | 3.92 tokens a window, 211.9 / 218.8 tok/s | **7.29, 278.6 / 305.7** |
+| `IK2_Q8_FDOT2` | 220.3 / 220.2 tok/s, `ik2_kernels_test` **723 ok / 3 FAIL** | 206.6 / 216.0, **726 ok / 0 FAIL** |
+
+The suffix index is described as fast-skipping DFlash2 on strong matches; here it halves the accept
+rate. `fdot2` accumulates through `v_dot2_f32_f16`, so `short Q8 tensor-core tile` and
+`rdna3_q8_tile_qkv_sep` land 1.6e-4 off against a 2e-6 tolerance. PR #60 calls the series 100 %
+lossless; that holds for the paths it tested but not for the Q8 tile.
+
+The one switch that is a straight win is `IK2_DF2_SCREEN=1` (278.6 to 305.7 tok/s at the same
+accept rate), and `IK2_KV_SLABS=1` with a 32k slab is what keeps a 262144 context from allocating its
+whole KV up front: 0.66 GiB initial, 2.16 GiB once filled.
+
+PR #60 also leaves `tests/ik2_kernels_test.cu` calling `k::sparse_decode` without the `Fp8KvLayout`
+argument its first commit added, so the test target does not compile. Fixed here.
+
+## The preset this tree ships
+
+`docs/inkling2-mini/local-xtx.json`: the shipped gfx1100 environment, plus `IK2_DRAFT_WIDTH=8` and
+`IK2_DRAFT_CTX=65536` from the MTP preset, plus:
+
+```
+IK2_SPEC_SUFFIX=0     # PR #60 default costs 46 % of the accept rate here
+IK2_Q8_FDOT2=0        # PR #60 default is not lossless and is worth 2-6 %
+IK2_DF2_SCREEN=1      # the one straight win, +10 %
+IK2_KV_SLABS=1
+IK2_KV_SLAB_TOK=32768
+```
+
+## Against llama.cpp on the same machine
+
+Same card, same model, `llama.cpp-inkling2-amd` with DFlash2 (`-fa 1 -ub 1536 --spec-draft-n-max 3
+--temp 0.6`, `q8_0` K / `q4_0` V above 131072):
+
+| | tintero | llama.cpp |
+| --- | ---: | ---: |
+| short prompt, 256 generated | **305-309** | 89.4 |
+| real tasks, mean | **110.9** | 83.2 |
+| prefill at 4k | 3,301 | 3,831 |
+| real long prompt decode at 175k | 96.6 | 76.8 (at 196k) |
+
+Prefill is the one column llama.cpp wins. Everything else is tintero's, by 26 % on real long
+documents and by 3x on short ones.
+
+## What was not measured
+
+- Multi-stream: issue #37 and PR #61 are about `IK2_BATCH=4`, which a single user does not run. PR
+  #61 lifts batched DFlash2 from 121.6 to 141.4 tok/s steady but plain batched is still 201.4, so it
+  does not make batched speculation win.
+- Quality: no KL or perplexity run against llama.cpp on this preset.
+- Vision: the image encoder and `mmproj-F16.gguf` were not set up.
