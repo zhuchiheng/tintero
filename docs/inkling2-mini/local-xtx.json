@@ -28,7 +28,7 @@
     "IK2_EXPERT_TILE_LDS": "1",
     "IK2_PREFILL_DENSE": "2",
     "IK2_FLASH": "1",
-    "IK2_FLASH_WAVES": "4",
+    "IK2_FLASH_WAVES": "8",
     "IK2_DENSE_WMMA": "1",
     "IK2_DECODE_SUBWAVE": "1",
     "IK2_ATTN_MMA": "3",

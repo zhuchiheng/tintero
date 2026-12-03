@@ -249,6 +249,59 @@ comparable to the tables above. Whether `ik2::layer_lora_pairs()` walks `n_layer
 whether the 48-layer model can even enumerate its 336 LoRA tensors; that was not checked. Nothing
 here needs LoRA unless the weights are fine-tuned, so the branch is left unmerged.
 
+## Grouped expert verification on HIP: implemented, correct, and 2 % slower
+
+Issue #37 says that with `IK2_BATCH>1` and a drafter the HIP build falls back to a per row ungrouped GEMV. The
+cause is smaller than that: `batch_group_row` is only allocated inside `#ifndef STRATA_USE_HIP` in
+`src/ik2/ik2_main.cu`, so on HIP `buf.row` is always null and the grouped branch of `ik2_decode.cu` is dead code
+for every path, the single conversation window included. Removing those guards and widening the branch to
+`S <= 64` speculative windows builds, passes `ik2_kernels_test` (726 ok, 0 FAIL) and is slower:
+
+| depth | grouped verify | ungrouped | |
+| ---: | ---: | ---: | ---: |
+| 4,096 decode tok/s | 275.9 | 283.2 | -2.6 % |
+| 32,768 decode tok/s | 264.6 | 270.4 | -2.1 % |
+| 32,768 prefill tok/s | 2,971.5 | 2,977.5 | -0.2 %, noise |
+
+The reason is arithmetic, not scheduling. `group_route` counts `groups = distinct + (S - distinct)/kGroupMax` with
+`distinct = min(E, S)`, and this model has `E = 128`. A single conversation verifies `S = 8` rows, so
+`groups = 8` and not one expert is merged: the only change left is the kernel swap (`rdna3_experts_block_gu/down`
+instead of `experts_gate_up_swiglu/down`), and the block kernels pay a per group setup that eight rows cannot
+amortise. Merging starts only once `S` passes the expert count, which a single sequence cannot reach; four
+conversations would reach 32, and four conversations already win by dropping the drafter (149.5 against 105.8,
+see the multi stream section). The three edits were reverted.
+
+## The prefill attention tile width is monotone: wider wins, 8 waves is the peak
+
+`rdna3_flash` (`src/ik2/ik2_attention_kernels.cu`) gives each CTA `waves * 16` queries and `IK2_FLASH_WAVES`
+picks `waves`, so it is the same knob llama.cpp tunes with its adaptive query tile. On llama.cpp the wide tile has
+to be switched by depth because it loses on a short ring; here there is nothing to switch, the curve is monotone
+up to 8:
+
+| `IK2_FLASH_WAVES` | 4,096 prefill (repeat 2) | 32,768 prefill (mean of 2) | 65,536 prefill (mean of 4) |
+| ---: | ---: | ---: | ---: |
+| 1 | 2,838.5 | 2,256.0 | - |
+| 2 | 3,220.1 | 2,713.1 | - |
+| 4, the old preset | 3,297.9 | 2,966.3 | 2,480.6 |
+| **8, the preset now** | 3,292.6 | **3,005.6** | **2,539.1** |
+| 16 | 3,245.6 | 2,928.0 | - |
+
+Both repeats of 8 (3,008.5 and 3,002.7) sit above both repeats of 4 (2,975.9 and 2,956.6), so the +1.3 % at
+32,768 is not noise; 4,096 is a tie. At 65,536 the gain grows to **+2.4 %** and the four samples separate
+completely: 2,522.5 / 2,559.9 / 2,519.4 / 2,554.5 for 8 against 2,477.4 / 2,497.4 / 2,451.9 / 2,495.9 for 4.
+16 is 2.9 % below 8 at 32,768 and needs a new `case` in the switch, which is not kept.
+
+Making the width depend on the KV span, the way llama.cpp does, is a large loss here: a sliding layer's span is
+its ring, 1,024 cells, so a narrow tile makes every CTA read that ring four times over.
+
+| 32,768 prefill | wide everywhere | narrow below 4,096 | narrow below 16,384 |
+| --- | ---: | ---: | ---: |
+| `waves = 4` | 2,966.3 | 2,425.1 | 2,416.1 |
+| `waves = 8` | 3,005.6 | 2,483.2 | 2,480.1 |
+
+The two thresholds give the same answer because all 40 sliding layers fall below both. The adaptive branch was
+removed. Decode does not use this kernel, so its column in these tables only shows the noise scale, about 2 %.
+
 ## What was not measured
 
 - Quality: no KL or perplexity run against llama.cpp on this preset.
