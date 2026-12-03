@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,44 @@ struct StFile {
     uint64_t data0 = 0;
     std::map<std::string, StTensor> t;
 };
+
+// config.json beside the weights: the draft layers that keep the 1024 window, and the rope theta of the others. A
+// DFlash2-Global checkpoint turns some layers to full attention (layer_types full_attention, global_rope_theta), and
+// running those with the window and the stock theta drafts the wrong distribution. Returns false when the file has no
+// full_attention layer, which leaves the caller's own layer map in charge.
+struct StConfig {
+    std::vector<bool> local;   // per layer, true: keeps the 1024 window
+    float global_theta = 0.f;
+};
+
+inline bool st_read_config(const std::string& st_path, StConfig& out) {
+    std::filesystem::path p(st_path);
+    std::ifstream file((p.parent_path() / "config.json").string());
+    if (!file) return false;
+    const std::string s((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const size_t lt = s.find("\"layer_types\"");
+    if (lt == std::string::npos) return false;
+    const size_t b0 = s.find('[', lt);
+    const size_t b1 = b0 == std::string::npos ? b0 : s.find(']', b0);
+    if (b0 == std::string::npos || b1 == std::string::npos) return false;
+    bool any_full = false;
+    for (size_t i = b0; i < b1;) {
+        const size_t q0 = s.find('"', i);
+        if (q0 == std::string::npos || q0 > b1) break;
+        const size_t q1 = s.find('"', q0 + 1);
+        if (q1 == std::string::npos || q1 > b1) break;
+        const bool full = s.compare(q0 + 1, q1 - q0 - 1, "full_attention") == 0;
+        any_full = any_full || full;
+        out.local.push_back(!full);
+        i = q1 + 1;
+    }
+    if (!any_full || out.local.empty()) return false;
+    const size_t gk = s.find("\"global_rope_theta\"");
+    const size_t gc = gk == std::string::npos ? gk : s.find(':', gk);
+    out.global_theta = gc == std::string::npos ? 1e6f : std::strtof(s.c_str() + gc + 1, nullptr);
+    if (!(out.global_theta > 0.f)) out.global_theta = 1e6f;
+    return true;
+}
 
 inline StFile st_open(const std::string& path) {
     StFile f;

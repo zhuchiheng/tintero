@@ -16,18 +16,20 @@ void prepare_keys(Drafter* d, float* x, const float* weight, int rows, int nh, c
 
 void context(Drafter* d, const float* taps, int ld, int first, int rows, int position) {
     auto& f = *d->flash;
-    const int cap = d->L.front().cap;
+    // Layers may carry different caps (a DFlash2-Global full_context layer keeps more than the window), so every
+    // layer wraps at its own cap instead of borrowing layer 0's.
+    for (auto& l : d->L) l.wrap = l.cap;
     while (rows) {
-        const int at = position % cap;
-        const int n = std::min({rows, kMixRows, cap - at});
+        const int at = position % d->L.front().cap;
+        const int n = std::min({rows, kMixRows, d->L.front().cap - at});
         gather<<<dim3(width / 256, n, 4), 256, 0, d->s>>>(taps, ld, first, f.packed);
         gemm_bf(d, f.fc, width, 4 * width, f.packed, n, d->mix, width);
         norm<<<n, 256, 0, d->s>>>(d->mix, nullptr, f.hidden_norm, width, d->mix);
         backbone_input(d, d->mix, n * width, d->hb);
         iota_kernel<<<(n + 255) / 256, 256, 0, d->s>>>(d->ctx_pos, position, n);
         for (auto& l : d->L) {
-            float* keys = l.kc + size_t(at) * kdim;
-            float* values = l.vc + size_t(at) * kdim;
+            float* keys = l.kc + size_t(at % l.wrap) * kdim;
+            float* values = l.vc + size_t(at % l.wrap) * kdim;
             project_backbone(d, l.wk, kdim, width, d->hb, n, keys, kdim);
             project_backbone(d, l.wv, kdim, width, d->hb, n, values, kdim);
             prepare_keys(d, keys, l.k_norm, n, kv_heads, d->ctx_pos);

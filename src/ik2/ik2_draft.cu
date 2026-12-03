@@ -46,12 +46,14 @@ struct DLayer {
     struct Conv { uint16_t *projection, *base; };
     Conv attention_conv{}, mlp_conv{};
     bool local = false;
+    float theta = 1e6f;   // a full_attention layer of a DFlash2-Global checkpoint carries its own
     float *in_norm, *post_norm, *dflare, *q_norm, *k_norm, *k_norm_ctx;
     Backbone wq, wk, wv, wo, wgu, wd;
     uint16_t *wkc, *wvc;   // DSpark context projections, BF16 [out][in]
     float *kc = nullptr, *vc = nullptr;                    // the context caches, F32 [cap][KV * 128] (a window's
     uint16_t *kc16 = nullptr, *vc16 = nullptr;             //  layer) or FP16 (the layer that sees the whole context)
     int cap = 0;                                           // their rows: a ring of the last cap positions
+    int wrap = 0;                                          // the cap each layer wraps at in df2::context
 };
 
 struct Drafter {
@@ -303,10 +305,11 @@ void layer_attn(Drafter* d, DLayer& l, int P, float* out, int graph_splits = 0) 
     project_backbone(d, l.wv, KD, d->C, d->hb, T, d->vv, KD);
     k::rms(d->q, l.q_norm, T * d->H, 128, d->eps, d->q, d->s);
     k::rms(d->kk, l.k_norm, T * d->KV, 128, d->eps, d->kk, d->s);
-    k::rope_neox(d->q, T, d->H, d->pos, d->theta, d->s);
-    k::rope_neox(d->kk, T, d->KV, d->pos, d->theta, d->s);
+    k::rope_neox(d->q, T, d->H, d->pos, l.theta, d->s);
+    k::rope_neox(d->kk, T, d->KV, d->pos, l.theta, d->s);
     // Local layers (0, 1, 3, 4) match SGLang inkling2_mtp.py's window_anchor_at_start=True with window=1024:
     // every query in the block [P .. P+7] sees context [max(0, P - 1023) .. P-1] plus all 8 block tokens.
+    // A DFlash2-Global checkpoint moves its full_attention layers to the whole context (config.json).
     if (graph_splits > 0) {
         const int window = l.local ? 1023 : l.cap;
         const int S = l.local ? 4 : graph_splits;
@@ -346,6 +349,11 @@ const std::vector<int>& tap_layers() {
 
 Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cudaStream_t s, int slots) {
     const StFile f = st_open(path);
+    // IK2_DRAFT_GLOBAL=1 lets a DFlash2-Global checkpoint's full_attention layers (config.json) see the whole context.
+    // Off by default: such a checkpoint faults on this card, see LOCAL-XTX-MEASUREMENTS.md.
+    static const bool draft_global = [] { const char* e = getenv("IK2_DRAFT_GLOBAL"); return e && std::atoi(e) != 0; }();
+    StConfig cfg;
+    const bool cfg_ok = draft_global && st_read_config(f.path, cfg);
     auto* d = new Drafter;
     d->graphs.resize(slots);
     d->C = C, d->ctx = ctx, d->blas = blas, d->s = s;
@@ -402,6 +410,8 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         DLayer& l = d->L[i];
         const std::string b = "layers." + std::to_string(i) + ".";
         l.local = d->flash || (mini ? i != 1 : std::find(std::begin(local_ids), std::end(local_ids), i) != std::end(local_ids));
+        if (cfg_ok && i < (int) cfg.local.size()) l.local = cfg.local[i];
+        l.theta = l.local ? d->theta : cfg.global_theta;
         l.in_norm = up32(d, st_bf16(f, b + "input_layernorm.weight", {C}));
         l.post_norm = up32(d, st_bf16(f, b + "post_attention_layernorm.weight", {C}));
         if (!d->flash) l.dflare = up32(d, st_bf16(f, b + "dflare_norm.weight", {C}));
@@ -431,8 +441,11 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
             l.wgu = backbone(d, g, C);
         }
         l.wd = backbone(d, st_bf16(f, b + "mlp.down_proj.weight", {C, F}), F);
-        if (l.local) {   // (a window of 1024: a ring of 2048 rows, F32)
-            l.cap = std::min(ctx, 2048);
+        // A DFlash2 checkpoint (d->flash) reaches its layer caches only through l.kc / l.vc: df2::context writes them
+        // and df2::block reads them, neither knows kc16. So a full_context layer of a DFlash2-Global checkpoint still
+        // owns the F32 buffers and just carries a longer cap; only the DSpark path reads kc16.
+        if (l.local || d->flash) {   // (a window of 1024, or the whole context for a DFlash2-Global layer: F32)
+            l.cap = l.local ? std::min(ctx, 2048) : d->cap;
             l.kc = dalloc<float>((size_t) slots * l.cap * KV * 128);
             l.vc = dalloc<float>((size_t) slots * l.cap * KV * 128);
             d->vram += (size_t) slots * l.cap * KV * 128 * 8;
@@ -597,7 +610,7 @@ void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos
             gemm_bf(d, l.wkc, KD, C, d->hb, n, kd, KD);
             gemm_bf(d, l.wvc, KD, C, d->hb, n, vd, KD);
             k::rms(kd, l.k_norm_ctx, n * d->KV, 128, d->eps, kd, d->s);
-            k::rope_neox(kd, n, d->KV, d->ctx_pos, d->theta, d->s);
+            k::rope_neox(kd, n, d->KV, d->ctx_pos, l.theta, d->s);
             if (l.kc16) {
                 k::to_f16(kd, (size_t) n * KD, l.kc16 + (size_t) at * KD, d->s);
                 k::to_f16(vd, (size_t) n * KD, l.vc16 + (size_t) at * KD, d->s);
