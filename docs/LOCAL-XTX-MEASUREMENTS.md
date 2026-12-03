@@ -136,18 +136,77 @@ Same card, same model, `llama.cpp-inkling2-amd` with DFlash2 (`-fa 1 -ub 1536 --
 
 | | tintero | llama.cpp |
 | --- | ---: | ---: |
-| short prompt, 256 generated | **305-309** | 89.4 |
+| short prompt, repeating token ids | **293-308** | 89.4 |
+| short prompt, real prompt | 105-204 | 89.4 |
 | real tasks, mean | **110.9** | 83.2 |
 | prefill at 4k | 3,301 | 3,831 |
 | real long prompt decode at 175k | 96.6 | 76.8 (at 196k) |
 
 Prefill is the one column llama.cpp wins. Everything else is tintero's, by 26 % on real long
-documents and by 3x on short ones.
+documents and by 3x on a repeating token stream.
+
+The 293-308 row is a repeating token id sequence, which is the drafter's best case; on a real prompt
+the same binary measured 105 to 204 across three runs of one request. See the next section.
+
+## Two things that looked like engine problems and were not
+
+### A 2x "server is slower than the CLI" gap that was a measurement error
+
+At one point the server measured 162 tok/s and the CLI 300, which looked like the HTTP layer costing
+half the throughput. It does not. The two runs differed in three ways at once: the CLI run used
+`--ctx 8192` against the preset's 262144, a different token id sequence, and the server process was
+still running.
+
+A second engine cannot run beside the first on this card. tintero wants about 15 GiB; with a server
+already resident the second process pages to shared memory, and the tell is in the window timings:
+
+| | a window | a plain token |
+| --- | ---: | ---: |
+| both processes resident | 78.7 ms | 24.1 ms |
+| only one process | 26.7 ms | 9.4 ms |
+
+`Get-Counter '\GPU Adapter Memory(*)\Shared Usage'` showed 0.6 GB in use, which is the paging. Stop
+the server before any CLI measurement.
+
+Measured properly, the CLI and the server land in the same range (105 to 204 for the CLI, 140 to 177
+for the server on the same request), and the spread inside each is wider than the difference between
+them. `stream: true` against `stream: false` measured 160.9 and 139.9 in one round and 171.7 and 177.0
+in the next, which is the same story. The server layer is not the cost.
+
+### The 2.8x decode spread is the drafter, not the GPU
+
+`plain token` holds at 9.1 to 9.4 ms across runs while the total moves from 105 to 204 tok/s. The
+target model is steady; what moves is how many drafts the DFlash2 drafter gets accepted, which
+depends entirely on the token sequence. A repeating id stream accepts 7.29 tokens a window, a real
+code prompt around 4, and one bad anchor costs every window after it because each window starts from
+the previous accepted token.
+
+This is why every table in this file gives three repeats, and why the short-prompt rows should be
+read as a best case rather than a rate.
+
+## Multi-stream: four conversations are slower in aggregate than one
+
+Measured through the server with four different prompts, 256 generated each, greedy:
+
+| | `IK2_BATCH=1` | `IK2_BATCH=4` |
+| --- | ---: | ---: |
+| 1 concurrent | 162.3 | 140.2 |
+| 2 concurrent | 136.7 | 112.6 |
+| 4 concurrent | 120.9 | **108.2** |
+
+Aggregate throughput falls as concurrency rises, in both modes. This is issue #37: batched
+speculation on HIP verifies each slot's window without sharing expert reads, so four slots cost
+nearly four times the expert traffic. PR #61 adds that sharing and takes batched DFlash2 from 121.6
+to 141.4 steady, but plain batched decode is 201.4, so speculation still loses to not speculating
+when several conversations run at once.
+
+For a single user driving one conversation at a time, `IK2_BATCH=1` is the right setting and the
+number to expect is the single-stream one. With several conversations open, expect aggregate
+throughput below the single-stream figure, not above it.
 
 ## What was not measured
 
-- Multi-stream: issue #37 and PR #61 are about `IK2_BATCH=4`, which a single user does not run. PR
-  #61 lifts batched DFlash2 from 121.6 to 141.4 tok/s steady but plain batched is still 201.4, so it
-  does not make batched speculation win.
 - Quality: no KL or perplexity run against llama.cpp on this preset.
 - Vision: the image encoder and `mmproj-F16.gguf` were not set up.
+- Longer than 175k: the real long prompt table stops there. The engine accepts 262144.
+
