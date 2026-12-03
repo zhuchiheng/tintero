@@ -184,25 +184,38 @@ the previous accepted token.
 This is why every table in this file gives three repeats, and why the short-prompt rows should be
 read as a best case rather than a rate.
 
-## Multi-stream: four conversations are slower in aggregate than one
+## Multi-stream: the engine drops the drafter when a second conversation arrives
 
-Measured through the server with four different prompts, 256 generated each, greedy:
+Measured through the server with four different prompts, 256 generated each, greedy. The first
+table is the behaviour before the engine learned to skip drafting: aggregate throughput fell as
+concurrency rose, because batched speculation on HIP verifies each slot's window without sharing
+expert reads, so four slots cost nearly four times the expert traffic (issue #37).
 
-| | `IK2_BATCH=1` | `IK2_BATCH=4` |
+| | `IK2_BATCH=1` | `IK2_BATCH=4`, drafting on every slot |
 | --- | ---: | ---: |
 | 1 concurrent | 162.3 | 140.2 |
 | 2 concurrent | 136.7 | 112.6 |
 | 4 concurrent | 120.9 | **108.2** |
 
-Aggregate throughput falls as concurrency rises, in both modes. This is issue #37: batched
-speculation on HIP verifies each slot's window without sharing expert reads, so four slots cost
-nearly four times the expert traffic. PR #61 adds that sharing and takes batched DFlash2 from 121.6
-to 141.4 steady, but plain batched decode is 201.4, so speculation still loses to not speculating
-when several conversations run at once.
+`IK2_BATCH=4` now leaves the drafter to the single-conversation case and decodes plainly as soon as
+two or more conversations are active (`src/ik2/ik2_batch_serve.cuh`, `multi_no_draft`). Same preset,
+same drafter loaded, `IK2_BATCH=4`:
 
-For a single user driving one conversation at a time, `IK2_BATCH=1` is the right setting and the
-number to expect is the single-stream one. With several conversations open, expect aggregate
-throughput below the single-stream figure, not above it.
+| | 1 concurrent | 4 concurrent |
+| --- | ---: | ---: |
+| `IK2_SPEC_MULTI=1` (draft always) | 119.2 | 105.8 |
+| default (drop the drafter) | 126.1 | **149.5** |
+
+Four conversations gain 41 % and the single one does not lose. `IK2_SPEC_MULTI=1` restores the old
+behaviour. With no drafter loaded nothing changes.
+
+One preset covers both: `docs/inkling2-mini/local-xtx.json` with `IK2_BATCH` set to the conversation
+count. A second preset that left the drafter out by hand is gone, because the engine now makes that
+decision per step rather than per configuration.
+
+One thing to expect: with `IK2_BATCH=4` the engine divides `--max-context` by the slot count, so
+`/health` reports 65536 for a 262144 configuration. That is the per-slot figure, not a cap on the
+total.
 
 ## What was not measured
 
