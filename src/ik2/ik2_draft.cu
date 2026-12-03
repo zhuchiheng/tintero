@@ -615,7 +615,11 @@ void prefill_context(Drafter* d, const float* taps, int ld, int n, int pos, int 
 
 void commit_windows(Drafter* d, const float* taps, int ld, const std::vector<ContextWindow>& windows) {
     if (windows.empty()) return;
-    if (windows.size() == 1 || !d->flash) {
+    // The batched path below scatters into the DSpark layer caches (d->L, l.kc/l.vc). A DFlash2 checkpoint writes its
+    // context through df2::context instead (write_context's first line), and a DFlash2-Global layer that keeps the
+    // whole context owns no l.kc, so that path would scatter through a null pointer. Keep DFlash2 on the per window
+    // loop, which selects the window's slot and lets write_context route to df2::context.
+    if (windows.size() == 1 || d->flash) {
         for (const auto& w : windows) {
             select_slot(d, w.slot);
             write_context(d, taps, ld, w.first, w.count, w.position);
@@ -641,6 +645,7 @@ void commit_windows(Drafter* d, const float* taps, int ld, const std::vector<Con
     backbone_input(d, d->mix, n * d->C, d->hb);
     const int kd = d->KV * df2::head_dim;
     for (auto& l : d->L) {
+        if (!l.kc) continue;   // a layer that keeps the whole context owns kc16/vc16 only, there is no ring to scatter into
         project_backbone(d, l.wk, kd, d->C, d->hb, n, d->kk, kd);
         project_backbone(d, l.wv, kd, d->C, d->hb, n, d->vv, kd);
         df2::prepare_keys(d, d->kk, l.k_norm, n, d->KV, d->ctx_pos);
