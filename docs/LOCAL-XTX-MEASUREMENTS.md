@@ -217,6 +217,38 @@ One thing to expect: with `IK2_BATCH=4` the engine divides `--max-context` by th
 `/health` reports 65536 for a 262144 configuration. That is the per-slot figure, not a cap on the
 total.
 
+## Fork survey
+
+Every fork of `GodGMN/tintero` was fetched and diffed against `origin/main` at `b171b533`. GitHub
+lists five:
+
+| fork | branch | Commits ahead of upstream |
+| --- | --- | ---: |
+| `krescent/tintero` | `main` | 0 |
+| `JoseCarlosGarcia95/tintero` | `main` | 0 (only `feat/metal`, 46 behind) |
+| `ywageeh/maya-inkling-mini` | — | not a fork of tintero; that is MayaInk upstream |
+| `SergioSV96/tintero` | `feat/full-7group-f16-lora` | PR #66, unmerged |
+| `zhuchiheng/tintero` | `main` | this tree |
+
+The zero counts are real, not a fetch artefact: the upstream merges pull requests as squash
+commits, so the shas differ while the trees do not. `krescent`'s PR #62 and its cleanup branches are
+all inside upstream already.
+
+So the fork ecosystem holds exactly one thing that upstream does not: **PR #66, runtime LoRA over
+seven weight groups** (`attn_q/k/v/gate/output` plus `ffn_gate_up_exps` and `ffn_down_exps`,
++1065/−122). Two points about it matter here:
+
+- It has to be applied at runtime. Merging the rank-8 delta into the weights offline rounds it away
+  at the IQ4_NL step size, so the adapter cannot be baked in.
+- With no adapter loaded every call site returns before the first launch and the resident graph is
+  untouched, so it costs nothing when unused.
+
+Its own numbers — 98.6 tok/s at Batch=1, 199.9 aggregate at Batch=4 — come from a 24-layer
+`inkling2_loop` build on IQ4_NL, so they say nothing about this 48-layer `inkling2` tree and are not
+comparable to the tables above. Whether `ik2::layer_lora_pairs()` walks `n_layer` or `n_visit` decides
+whether the 48-layer model can even enumerate its 336 LoRA tensors; that was not checked. Nothing
+here needs LoRA unless the weights are fine-tuned, so the branch is left unmerged.
+
 ## What was not measured
 
 - Quality: no KL or perplexity run against llama.cpp on this preset.
