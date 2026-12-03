@@ -53,6 +53,9 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     };
     const int draft_width = drafter ? std::clamp(getenv("IK2_DRAFT_WIDTH") ? atoi(getenv("IK2_DRAFT_WIDTH")) : 7,
                                                   2, kBlockMax) : 1;
+    // IK2_SPEC_MULTI=1 keeps drafting with several conversations open; the default leaves the drafter to
+    // the single-conversation case, where it is the faster of the two (see the step loop below).
+    const bool multi_draft_off = !(getenv("IK2_SPEC_MULTI") && atoi(getenv("IK2_SPEC_MULTI")));
     const int max_rows = width * draft_width;
     k::ConvRec* rollback = nullptr;
     if (drafter) {
@@ -287,12 +290,19 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         }
         if (active.empty()) continue;
         const bool solo = drafter && active.size() == 1;
+        // Speculation pays on one conversation and loses on several: the verify reads each slot's experts
+        // separately, so four slots cost close to four times the expert traffic. Measured on an RX 7900 XTX,
+        // four concurrent 256-token requests: 158.0 tok/s aggregate with the drafter off against 108.2 with
+        // it on (IK2_BATCH=4 both ways). IK2_SPEC_MULTI=1 restores the old behaviour of drafting anyway.
+        const bool multi_no_draft = drafter && active.size() > 1 && multi_draft_off;
         if (solo) {
             auto& r = *slots[active.front()];
             B = solo_ctl[active.front()].choose(std::min(ctx - r.pos, r.limit - r.generated));
+        } else if (multi_no_draft) {
+            B = 1;
         }
         const double step_start = solo ? now() : 0;
-        rows.window = drafter ? B : 0;
+        rows.window = (drafter && !multi_no_draft) ? B : 0;
         for (int s : active) {
             const auto& r = *slots[s];
             const size_t first = rows.slots.size();
