@@ -52,7 +52,7 @@
     "IK2_KV_SLABS": "1",
     "IK2_KV_SLAB_TOK": "32768"
   },
-  "tokenizer": "D:/software/strata-lied/ik2pack/tokenizer",
+  "tokenizer": "D:/software/llama_cpp/model/inkling2/tokenizer",
   "reasoning_effort": "none",
   "model_name": "inkling-2-mini"
 }
