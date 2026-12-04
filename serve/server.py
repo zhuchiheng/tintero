@@ -1,7 +1,7 @@
 """serve/server.py - plan v0.3 P8: OpenAI and Anthropic endpoints over any engine that maps token ids to tokens.
 
-    python -m serve.server --engine mock --port 8095            (a scripted engine, for clients and tests)
-    python -m serve.server --engine tintero --config tintero.json --port 8080   (the real engine, resident)
+    python -m serve.server --engine mock                       (a scripted engine, for clients and tests)
+    python -m serve.server --engine tintero --config tintero.json   (the real engine, resident)
 
 OpenAI Chat Completions and Responses, Anthropic Messages, model discovery, tokenization,
 health and metrics. Optional MCP tools and an external vision encoder use the server config.
@@ -70,6 +70,7 @@ except OSError:
     MAYA_VERSION = None
 MAC_FREE_SETTLE_BYTES = 1 << 30    # macOS: the old engine's memory is back once free memory rises by less than this ...
 MAC_FREE_POLL_S = 0.5              # ... between two reads this far apart
+DEFAULT_PORT = 8085
 
 
 def mac_free_bytes() -> int | None:
@@ -3676,6 +3677,8 @@ class Service:
             call_end = f"</{dsml_token}{tool_calls_block_name}>"
         elif getattr(self.template, "hy4", False):   # (Hy4-flash: the end of its wrapper, after the last call's own)
             call_end = "</tool_calls%s>" % self.template.hy4_tag
+        elif getattr(self.template, "inkling", False):
+            call_end = INK_END
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -3832,7 +3835,7 @@ class Service:
                                 closed = True
                     if guard is not None:
                         got += 1
-                        act = guard.push(t, len(produced)) if not closed else None
+                        act = guard.push(t, len(produced)) if not closed or ink_budget is not None else None
                         if act is not None:
                             break                       # (gen.close(): STOP + drain, still holding the FIFO)
                         while sent < len(produced) - (guard.hold if not closed else 0):
@@ -3864,21 +3867,27 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     calls.append(fresh)
-            if closed and ink_budget is not None:
+            if closed and ink_budget is not None and act is None:
                 if max_new - len(produced) < len(ink_budget.close):
                     break
-                produced.extend(ink_budget.close)
                 ink_budget.active = False
-                sent = len(produced)
-                yield from ink_budget.close
-                if guard is not None:
-                    guard.thinking_closed(produced)
-                left = max_new - len(produced)
-                if left <= 0 or cancel.is_set() or self.stopping:
-                    break
-                cur = list(ids) + produced
-                continue
-            if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
+                for t in ink_budget.close:
+                    produced.append(t)
+                    if guard is not None:
+                        act = guard.push(t, len(produced))
+                        if act is not None:
+                            break
+                if act is None:
+                    sent = len(produced)
+                    yield from ink_budget.close
+                    if guard is not None:
+                        guard.thinking_closed(produced)
+                    left = max_new - len(produced)
+                    if left <= 0 or cancel.is_set() or self.stopping:
+                        break
+                    cur = list(ids) + produced
+                    continue
+            if closed and ink_budget is None:           # the budget, at a sentence's or line's end: the thinking ends
                 later = len(produced) - soft
                 canon = self._closed_as_rendered(ids, produced, think_end)
                 if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)
@@ -5829,7 +5838,7 @@ def lan_addresses() -> list[str]:
     return ([first] if ok(first) else []) + sorted(ip for ip in ips if ok(ip) and ip != first)
 
 
-def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+def serve(svc: Service, host="127.0.0.1", port=DEFAULT_PORT) -> ThreadingHTTPServer:
     svc.start_telemetry()
     httpd = Server((host, port), make_handler(svc))
     httpd.response_service = svc
@@ -6147,18 +6156,72 @@ def wrap_up(svc, engine):
             pass
 
 
+def launch_llama_cpp(args, cfg):
+    """Replace the launcher process with the upstream llama.cpp HTTP server."""
+    supported = {"backend", "model", "model_name", "exe", "context", "parallel", "host", "port", "gpu", "api_key"}
+    unknown = cfg.keys() - supported
+    if unknown:
+        raise ValueError(f"unsupported llama.cpp preset settings: {', '.join(sorted(unknown))}")
+    for option in ("tokenizer", "script", "idle_unload", "fit_max_tokens", "mcp_config", "parent_pipe"):
+        value = getattr(args, option)
+        if value is not None and value is not False:
+            raise ValueError(f"--{option.replace('_', '-')} is unsupported for llama.cpp presets")
+
+    exe = args.llama_bin or cfg.get("exe", "llama-server")
+    if not isinstance(exe, str) or Path(exe).stem not in ("llama", "llama-server"):
+        raise ValueError("--llama-bin or exe must name llama or llama-server")
+    model = args.model or cfg.get("model")
+    if not isinstance(model, str) or not Path(model).is_file():
+        raise ValueError("GGUF file missing: set --model to its path")
+    context = cfg.get("context", 2048)
+    if type(context) is not int or context < 1:
+        raise ValueError("context must be a positive integer")
+    parallel = cfg.get("parallel", 1)
+    if type(parallel) is not int or parallel < 1:
+        raise ValueError("parallel must be a positive integer")
+    total_context = context * parallel
+    if total_context > 2**31 - 1:
+        raise ValueError("context times parallel exceeds the llama.cpp context limit")
+    alias = cfg.get("model_name")
+    if not isinstance(alias, str) or not alias.strip():
+        raise ValueError("model_name must contain the served model alias")
+    host = args.host or cfg.get("host") or "127.0.0.1"
+    port = args.port
+    if not isinstance(host, str) or type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("set a host and a port between 1 and 65535")
+
+    if args.gpu is not None:
+        cfg["gpu"] = args.gpu
+    env = child_env(cfg)
+    api_keys = key_list(args.api_key or cfg.get("api_key"))
+    if api_keys:
+        # llama.cpp parses LLAMA_API_KEY as CSV, including quoted commas in individual keys.
+        env["LLAMA_API_KEY"] = ",".join('"' + key.replace('"', '""') + '"' for key in api_keys)
+    elif args.api_key or cfg.get("api_key"):
+        raise ValueError("api_key contains no usable keys")
+    command = [exe]
+    if Path(exe).stem == "llama":
+        command.append("serve")
+    command += ["-m", model, "-c", str(total_context), "-np", str(parallel), "--alias", alias, "--jinja",
+                "--reasoning", "off", "--host", host, "--port", str(port)]
+    print(f"[tintero] starting experimental llama.cpp text server on {host}:{port}", flush=True)
+    os.execvpe(exe, command, env)
+
+
 def main(argv=None) -> int:
     maya_names.alias_env(os.environ)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "tintero", "maya", "strata"], default="mock")   # (maya, strata: older names, kept for older scripts)
     ap.add_argument("--config", help="engine config JSON (exe, args, cwd, tokenizer, model_name)")
+    ap.add_argument("--llama-bin", help="llama or llama-server executable for a llama.cpp preset")
+    ap.add_argument("--model", help="override the GGUF path in a llama.cpp preset")
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
                          "on your network (set an API key); also \"host\" in the config")
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, help="listen port (also port in the config, default 8095)")
+    ap.add_argument("--port", type=int, help=f'listen port (overrides "port" in the config, default {DEFAULT_PORT})')
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", help="tokenizer directory (required for the native engine if absent from config)")
@@ -6183,11 +6246,18 @@ def main(argv=None) -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    if a.port is None:
+        a.port = cfg.get("port", DEFAULT_PORT)
+    if a.engine == "tintero" and cfg.get("backend") == "llama.cpp":
+        try:
+            launch_llama_cpp(a, cfg)
+        except (ValueError, OSError) as exc:
+            ap.error(str(exc))
+    if a.model is not None or a.llama_bin is not None:
+        ap.error("--model and --llama-bin require a llama.cpp preset")
     apply_server_env(cfg)
     if a.engine == "tintero" and not cfg:
         ap.error("--engine tintero needs --config")
-    if a.port is None:
-        a.port = cfg.get("port", 8095)
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [tintero] line, in the log too)
         sys.stdout = StampedStdout(sys.stdout)
     # the server's own lines go to the run's log as well (the engine writes its stderr there): a run whose terminal

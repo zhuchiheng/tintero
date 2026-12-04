@@ -5,6 +5,8 @@
 
 Tintero is a local inference server for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) supporting **AMD (HIP)** and **NVIDIA (CUDA)** GPUs on Linux and native **Windows** (MSVC with CUDA, or HIP on ROCm 7.2 for `gfx1100`), and [**Apple Silicon (Metal)**](docs/METAL.md) on macOS. On **24 GB+ VRAM** cards the CUDA and HIP engines keep the full quantized model resident with FP8/FP4 KV context scaling; on **12 GB** CUDA cards the engine runs with profile-warmed VRAM expert caching and a 3-tier **VRAM -> pinned RAM -> parallel Direct-I/O disk** store. Optional zero-retraining runtime abliteration (`IK2_ABLATE_MODE=on`) is included on CUDA and HIP.
 
+The launcher also supports experimental Qwen4 text chat and streaming through upstream llama.cpp. [Run the Qwen4 preset](docs/qwen4/README.md).
+
 ### Tested hardware
 
 | GPU | Workload | Throughput (tok/s) |
@@ -65,11 +67,12 @@ Compose builds from this checkout. To run the prebuilt `v0.2.1` images or releas
 
 On first start, Tintero exports the tokenizer from the GGUF into a Docker volume and reuses it on restart. An existing complete export in `ik2/tokenizer` takes precedence. Both the model and the existing tokenizer are mounted read-only. Compose waits for the engine to load the model before reporting the container healthy. Send the API request in step 3 when the command returns. If startup fails, use `docker compose logs cuda` or `docker compose logs hip`.
 
-Set `TINTERO_CONFIG=docs/inkling2-mini/<preset>.json` to use another [hardware preset](docs/PRESETS.md), `TINTERO_MODEL=models/<file>.gguf` to select a different model file, or `TINTERO_HTTP_PORT` to change the host port. Set `TINTERO_API_KEY` to require authentication. Use `TINTERO_MODELS_DIR` to mount another model directory or `TINTERO_TOKENIZER_DIR` for another directory containing `tokenizer/`.
+Compose publishes the API at `127.0.0.1:8085` by default. Set `TINTERO_HTTP_PORT` to change the host port.
+Set `TINTERO_CONFIG=docs/inkling2-mini/<preset>.json` to use another [hardware preset](docs/PRESETS.md) or `TINTERO_MODEL=models/<file>.gguf` to select a different model file. Set `TINTERO_API_KEY` to require authentication. Use `TINTERO_MODELS_DIR` to mount another model directory or `TINTERO_TOKENIZER_DIR` for another directory containing `tokenizer/`.
 
 Set `IK2_ABLATE_MODE=on` to enable runtime abliteration.
 
-For direct `docker run` launches, set `TINTERO_HOST` and `TINTERO_PORT` to change the container's bind address and port. The Docker health check uses those settings.
+For direct `docker run` launches, use `-p 127.0.0.1:8085:8080`. Inside the container, the server and health check use `TINTERO_HOST` and `TINTERO_PORT`, which default to `0.0.0.0` and `8080`.
 
 <details>
 <summary>Without Docker: prebuilt release archive or build from source</summary>
@@ -93,7 +96,7 @@ AMD HIP (`gfx1100`, tested with ROCm 7.2.1):
 
 ```sh
 cmake -S . -B build-ik2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_TESTS=OFF \
+  -DTINTERO_ENABLE_HIP=ON -DTINTERO_BUILD_TESTS=OFF \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100
 cmake --build build-ik2 --target tintero -j4
@@ -103,7 +106,7 @@ NVIDIA CUDA (`sm_80+` — RTX 30/40/50 series, A100, H100, DGX Spark):
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON \
+  -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON \
   -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --target tintero ik2_kernels_test -j4
 ./build/ik2_kernels_test
@@ -112,7 +115,7 @@ cmake --build build --target tintero ik2_kernels_test -j4
 Windows (MSVC + CUDA, tested with Visual Studio 2022 Build Tools and CUDA 13.1 on an RTX 4070 12 GB — run each line in *Developer PowerShell for VS*):
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --target tintero ik2_kernels_test ik2_host_store_test ik2_served_policy_test -j4
 ctest --test-dir build --output-on-failure
 ```
